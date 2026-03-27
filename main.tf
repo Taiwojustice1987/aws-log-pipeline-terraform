@@ -17,6 +17,57 @@ resource "aws_kms_key" "logs_key" {
 }
 
 # ---------------------------
+# S3 Encryption (KMS)
+# ---------------------------
+resource "aws_s3_bucket_server_side_encryption_configuration" "logs_encryption" {
+  bucket = aws_s3_bucket.logs.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      kms_master_key_id = aws_kms_key.logs_key.arn
+      sse_algorithm     = "aws:kms"
+    }
+  }
+}
+
+# ---------------------------
+# S3 Bucket Policy (STRICT)
+# ---------------------------
+resource "aws_s3_bucket_policy" "logs_policy" {
+  bucket = aws_s3_bucket.logs.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      # Allow Firehose
+      {
+        Sid = "AllowFirehoseWrite"
+        Effect = "Allow"
+        Principal = {
+          AWS = aws_iam_role.firehose_role.arn
+        }
+        Action = "s3:PutObject"
+        Resource = "${aws_s3_bucket.logs.arn}/*"
+      },
+
+      # Deny unencrypted uploads
+      {
+        Sid = "DenyUnEncryptedObjectUploads"
+        Effect = "Deny"
+        Principal = "*"
+        Action = "s3:PutObject"
+        Resource = "${aws_s3_bucket.logs.arn}/*"
+        Condition = {
+          StringNotEquals = {
+            "s3:x-amz-server-side-encryption" = "aws:kms"
+          }
+        }
+      }
+    ]
+  })
+}
+
+# ---------------------------
 # IAM Role for Firehose
 # ---------------------------
 resource "aws_iam_role" "firehose_role" {
@@ -35,7 +86,7 @@ resource "aws_iam_role" "firehose_role" {
 }
 
 # ---------------------------
-# IAM Role for CloudWatch Logs → Firehose (NEW FIX)
+# IAM Role for CloudWatch Logs
 # ---------------------------
 resource "aws_iam_role" "cloudwatch_role" {
   name = "${var.project_name}-cloudwatch-role"
@@ -72,9 +123,7 @@ resource "aws_iam_role_policy" "firehose_policy" {
       },
       {
         Effect = "Allow"
-        Action = [
-          "lambda:InvokeFunction"
-        ]
+        Action = "lambda:InvokeFunction"
         Resource = "*"
       },
       {
@@ -91,7 +140,7 @@ resource "aws_iam_role_policy" "firehose_policy" {
 }
 
 # ---------------------------
-# CloudWatch Policy (NEW FIX)
+# CloudWatch Policy
 # ---------------------------
 resource "aws_iam_role_policy" "cloudwatch_policy" {
   name = "${var.project_name}-cloudwatch-policy"
@@ -111,7 +160,7 @@ resource "aws_iam_role_policy" "cloudwatch_policy" {
 }
 
 # ---------------------------
-# IAM Role for Lambda
+# Lambda Role
 # ---------------------------
 resource "aws_iam_role" "lambda_role" {
   name = "${var.project_name}-lambda-role"
@@ -166,13 +215,7 @@ resource "aws_glue_catalog_table" "logs_table" {
   }
 
   storage_descriptor {
-    location      = "s3://${aws_s3_bucket.logs.bucket}/data/"
-    input_format  = "org.apache.hadoop.mapred.TextInputFormat"
-    output_format = "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat"
-
-    ser_de_info {
-      serialization_library = "org.openx.data.jsonserde.JsonSerDe"
-    }
+    location = "s3://${aws_s3_bucket.logs.bucket}/data/"
 
     columns {
       name = "message"
@@ -187,7 +230,7 @@ resource "aws_glue_catalog_table" "logs_table" {
 }
 
 # ---------------------------
-# Firehose (Parquet Enabled)
+# Firehose (Enterprise)
 # ---------------------------
 resource "aws_kinesis_firehose_delivery_stream" "logs" {
   name        = "${var.project_name}-firehose"
@@ -196,6 +239,8 @@ resource "aws_kinesis_firehose_delivery_stream" "logs" {
   extended_s3_configuration {
     role_arn   = aws_iam_role.firehose_role.arn
     bucket_arn = aws_s3_bucket.logs.arn
+
+    kms_key_arn = aws_kms_key.logs_key.arn
 
     prefix              = "data/year=!{timestamp:yyyy}/month=!{timestamp:MM}/day=!{timestamp:dd}/"
     error_output_prefix = "errors/"
@@ -253,7 +298,7 @@ resource "aws_cloudwatch_log_group" "example" {
 }
 
 # ---------------------------
-# CloudWatch → Firehose (FIXED)
+# Subscription Filter
 # ---------------------------
 resource "aws_cloudwatch_log_subscription_filter" "logs_to_firehose" {
   name            = "logs-to-firehose"
@@ -266,4 +311,51 @@ resource "aws_cloudwatch_log_subscription_filter" "logs_to_firehose" {
     aws_kinesis_firehose_delivery_stream.logs,
     aws_iam_role_policy.cloudwatch_policy
   ]
+}
+
+# ---------------------------
+# SNS Topic (Alerts)
+# ---------------------------
+resource "aws_sns_topic" "alerts" {
+  name = "pipeline-alerts"
+}
+
+# ---------------------------
+# Firehose Alarm
+# ---------------------------
+resource "aws_cloudwatch_metric_alarm" "firehose_delivery_failed" {
+  alarm_name          = "firehose-delivery-failed"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  metric_name         = "DeliveryToS3.Failed"
+  namespace           = "AWS/Firehose"
+  period              = 60
+  statistic           = "Sum"
+  threshold           = 0
+
+  alarm_actions = [aws_sns_topic.alerts.arn]
+
+  dimensions = {
+    DeliveryStreamName = aws_kinesis_firehose_delivery_stream.logs.name
+  }
+}
+
+# ---------------------------
+# Lambda Alarm
+# ---------------------------
+resource "aws_cloudwatch_metric_alarm" "lambda_transform_failed" {
+  alarm_name          = "lambda-transform-failures"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  metric_name         = "Errors"
+  namespace           = "AWS/Lambda"
+  period              = 60
+  statistic           = "Sum"
+  threshold           = 0
+
+  alarm_actions = [aws_sns_topic.alerts.arn]
+
+  dimensions = {
+    FunctionName = aws_lambda_function.transform.function_name
+  }
 }
